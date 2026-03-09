@@ -1,0 +1,402 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.integrate import odeint
+import os
+import pandas as pd
+
+# parameter sistem motor
+J = 0.01  #moment of inertia
+b = 0.1   #damping ratio
+K = 0.01  #motor constant
+setpoint = 1000
+
+t = np.linspace(0, 10, 1000)
+dt = t[1] - t[0]
+
+
+def motor_speed(x, t, u):
+    theta, omega = x
+    dxdt = [omega, (u - b*omega - K*theta)/J]
+    return dxdt
+
+
+def pid_controller(y, setpoint, integral, last_error, dt, Kp, Ki, Kd):
+    error = setpoint - y
+    integral += error * dt
+    derivative = (error - last_error) / dt
+    output = Kp * error + Ki * integral + Kd * derivative
+    return output, integral, error
+
+
+print("============================================================")
+print("CONFIG 1 - RMSE Dominant Fitness")
+print("Pop=10, Gen=50, Mutation=0.3, Crossover=0.7")
+print("Fitness: 0.6*RMSE + 0.2*OS + 0.1*RT + 0.1*ST")
+print("============================================================")
+
+population_size = 10
+num_generations = 50
+mutation_rate = 0.3
+crossover_rate = 0.7
+population = [np.random.rand(3) * [10, 5, 1] for _ in range(population_size)]
+
+
+def selection(population, fitnesses, t_size=3):
+    selected_indices = np.random.choice(range(len(population)), t_size, replace=False)
+    selected_fitnesses = [fitnesses[idx][1] for idx in selected_indices]
+    winner_index = selected_indices[np.argmin(selected_fitnesses)]
+    return population[winner_index]
+
+def crossover(individual1, individual2):
+    if np.random.rand() < crossover_rate:
+        point = np.random.randint(1, len(individual1) - 1)
+        return (np.concatenate([individual1[:point], individual2[point:]]),
+                np.concatenate([individual2[:point], individual1[point:]]))
+    else:
+        return individual1, individual2
+
+def mutate(individual):
+    if np.random.rand() < mutation_rate:
+        mutation_point = np.random.randint(0, len(individual))
+        individual[mutation_point] += np.random.normal(0, 0.5)
+        individual[mutation_point] = max(0, individual[mutation_point])
+    return individual
+
+def evaluate(gen, indiv_id, individual, record, config_name):
+    Kp, Ki, Kd = individual
+    y0 = [0, 0]
+    y = [0]
+    integral_err = 0
+    last_err = 0
+    for i in range(1, len(t)):
+        u, integral, err = pid_controller(y[-1], setpoint, integral_err, last_err, dt, Kp, Ki, Kd)
+        integral_err = integral
+        last_err = err
+        next_point = odeint(motor_speed, y0, [t[i-1], t[i]], args=(u,))[-1]
+        y0 = next_point
+        y.append(next_point[0])
+
+    rmse = np.sqrt(np.mean((setpoint - np.array(y))**2))
+    overshoot = (max(y) - setpoint) / setpoint * 100
+    rise_time_indices = np.where(np.array(y) > setpoint * 0.9)[0]
+    rise_time = t[rise_time_indices[0]] if rise_time_indices.size > 0 else 10000
+    settling_time_indices = np.where(np.abs(np.array(y) - setpoint) < setpoint * 0.02)[0]
+    settling_time = t[settling_time_indices[0]] if settling_time_indices.size > 0 else 10000
+
+    if config_name == "config1":
+        fitness = (0.6*rmse) + (0.2*overshoot) + (0.1*rise_time) + (0.1*settling_time)
+    elif config_name == "config2":
+        fitness = (0.2*rmse) + (0.4*overshoot) + (0.1*rise_time) + (0.3*settling_time)
+    elif config_name == "config3":
+        fitness = (0.3*rmse) + (0.1*overshoot) + (0.5*rise_time) + (0.1*settling_time)
+
+    filename = format(gen, '03d')+'_'+format(indiv_id, '03d')
+
+
+    if record:
+        foldername = config_name + "_motor_speed/"
+        os.makedirs(foldername, exist_ok=True)
+        plt.figure()
+        plt.plot(t, np.array(y))
+        plt.ylim(0, setpoint+(0.35*setpoint))
+        plt.grid(True)
+        plt.title('Motor Speed - ' + config_name.upper())
+        plt.xlabel('Time (s)')
+        plt.ylabel('RPM')
+        plt.savefig(foldername+filename+'.png')
+        plt.close()
+
+    return filename, fitness, rmse, overshoot, rise_time, settling_time, np.array(y)
+
+
+records = []
+best_overall_fitness = np.inf
+best_overall_individual = None
+best_overall_y = None
+best_overall_metrics = None
+
+for generation in range(num_generations):
+    print("========================================")
+    print("Gen: ", generation)
+
+    fitnesses = []
+    idx = 0
+    for individual in population:
+        filename, fitness, rmse, overshoot, rise_time, settling_time, y = evaluate(generation, idx, individual, record=True, config_name="config1")
+        fitnesses.append((filename, fitness, rmse, overshoot, rise_time, settling_time, individual))
+        idx=idx+1
+
+        print("---------------------------------------")
+        print("(Kp, Ki, Kd): ", individual)
+        print("fitness: ", fitness)
+        print("rmse: ", rmse)
+        print("overshoot: ", overshoot)
+        print("rise_time: ", rise_time)
+        print("settling_time: ", settling_time)
+
+    gen_best_idx = np.argmin([f[1] for f in fitnesses])
+    if fitnesses[gen_best_idx][1] < best_overall_fitness:
+        best_overall_fitness = fitnesses[gen_best_idx][1]
+        best_overall_individual = fitnesses[gen_best_idx][6].copy()
+        best_overall_metrics = (fitnesses[gen_best_idx][2], fitnesses[gen_best_idx][3],
+                                fitnesses[gen_best_idx][4], fitnesses[gen_best_idx][5])
+        _, _, _, _, _, _, best_overall_y = evaluate(generation, gen_best_idx, best_overall_individual, record=False, config_name="config1")
+
+    for filename, fitness, rmse, overshoot, rise_time, settling_time, individual in fitnesses:
+        records.append([generation] + individual.tolist() + [filename, fitness, rmse, overshoot, rise_time, settling_time])
+
+    new_population = []
+    while len(new_population) < population_size:
+        parent1 = selection(population, fitnesses)
+        new_population.append(parent1)
+        parent2 = selection(population, fitnesses)
+        new_population.append(parent2)
+        child1, child2 = crossover(parent1, parent2)
+        new_population.append(child1)
+        new_population.append(child2)
+        new_population.append(mutate(child1.copy()))
+        new_population.append(mutate(child2.copy()))
+
+    population = new_population[:population_size]
+    print("========================================")
+
+Kp, Ki, Kd = best_overall_individual
+rmse, overshoot, rise_time, settling_time = best_overall_metrics
+plt.figure(figsize=(10, 6))
+plt.plot(t, best_overall_y, 'b-', linewidth=2, label='Motor Speed')
+plt.axhline(y=setpoint, color='r', linestyle='--', linewidth=1.5, label=f'Setpoint = {setpoint} RPM')
+plt.axhline(y=setpoint*1.02, color='g', linestyle=':', linewidth=1)
+plt.axhline(y=setpoint*0.98, color='g', linestyle=':', linewidth=1, label='±2% Settling Band')
+plt.ylim(0, setpoint+(0.35*setpoint))
+plt.grid(True)
+plt.title('Best Motor Speed Response - Config 1\n(Fitness: 0.6*RMSE + 0.2*OS + 0.1*RT + 0.1*ST)')
+plt.xlabel('Time (s)')
+plt.ylabel('RPM')
+legend_text = (f"Kp = {Kp:.4f}\nKi = {Ki:.4f}\nKd = {Kd:.4f}\n"
+               f"─────────────\n"
+               f"RMSE        = {rmse:.2f}\n"
+               f"Overshoot   = {overshoot:.2f}%\n"
+               f"Rise Time   = {rise_time:.3f} s\n"
+               f"Settling T  = {settling_time:.3f} s\n"
+               f"Fitness     = {best_overall_fitness:.4f}")
+props = dict(boxstyle='round', facecolor='lightyellow', alpha=0.85)
+plt.text(0.65, 0.35, legend_text, transform=plt.gca().transAxes,
+         fontsize=9, verticalalignment='top', bbox=props, fontfamily='monospace')
+plt.legend(loc='upper left', fontsize=9)
+plt.tight_layout()
+plt.savefig('config1_best_response.png', dpi=150)
+plt.close()
+
+print("\n========================================")
+print("BEST RESULT - CONFIG 1")
+print(f"Kp={Kp:.4f}, Ki={Ki:.4f}, Kd={Kd:.4f}")
+print(f"RMSE={rmse:.4f}, Overshoot={overshoot:.4f}%")
+print(f"Rise Time={rise_time:.4f}s, Settling Time={settling_time:.4f}s")
+print(f"Best Fitness={best_overall_fitness:.4f}")
+print("========================================")
+
+df = pd.DataFrame(records, columns=['Generation', 'Kp', 'Ki', 'Kd', 'filename', 'Fitness', 'RMSE', 'Overshoot', 'RiseTime', 'SettlingTime'])
+df.to_excel('config1_pid_ga_records.xlsx', index=False)
+
+
+print("\n============================================================")
+print("CONFIG 2 - Overshoot & Settling Time Dominant Fitness")
+print("Pop=15, Gen=60, Mutation=0.6, Crossover=0.4")
+print("Fitness: 0.2*RMSE + 0.4*OS + 0.1*RT + 0.3*ST")
+print("============================================================")
+
+population_size = 15
+num_generations = 60
+mutation_rate = 0.6
+crossover_rate = 0.4
+population = [np.random.rand(3) * [10, 5, 1] for _ in range(population_size)]
+
+records = []
+best_overall_fitness = np.inf
+best_overall_individual = None
+best_overall_y = None
+best_overall_metrics = None
+
+for generation in range(num_generations):
+    print("========================================")
+    print("Gen: ", generation)
+
+    fitnesses = []
+    idx = 0
+    for individual in population:
+        filename, fitness, rmse, overshoot, rise_time, settling_time, y = evaluate(generation, idx, individual, record=True, config_name="config2")
+        fitnesses.append((filename, fitness, rmse, overshoot, rise_time, settling_time, individual))
+        idx=idx+1
+
+        print("---------------------------------------")
+        print("(Kp, Ki, Kd): ", individual)
+        print("fitness: ", fitness)
+        print("rmse: ", rmse)
+        print("overshoot: ", overshoot)
+        print("rise_time: ", rise_time)
+        print("settling_time: ", settling_time)
+
+    gen_best_idx = np.argmin([f[1] for f in fitnesses])
+    if fitnesses[gen_best_idx][1] < best_overall_fitness:
+        best_overall_fitness = fitnesses[gen_best_idx][1]
+        best_overall_individual = fitnesses[gen_best_idx][6].copy()
+        best_overall_metrics = (fitnesses[gen_best_idx][2], fitnesses[gen_best_idx][3],
+                                fitnesses[gen_best_idx][4], fitnesses[gen_best_idx][5])
+        _, _, _, _, _, _, best_overall_y = evaluate(generation, gen_best_idx, best_overall_individual, record=False, config_name="config2")
+
+    for filename, fitness, rmse, overshoot, rise_time, settling_time, individual in fitnesses:
+        records.append([generation] + individual.tolist() + [filename, fitness, rmse, overshoot, rise_time, settling_time])
+
+    new_population = []
+    while len(new_population) < population_size:
+        parent1 = selection(population, fitnesses)
+        new_population.append(parent1)
+        parent2 = selection(population, fitnesses)
+        new_population.append(parent2)
+        child1, child2 = crossover(parent1, parent2)
+        new_population.append(child1)
+        new_population.append(child2)
+        new_population.append(mutate(child1.copy()))
+        new_population.append(mutate(child2.copy()))
+
+    population = new_population[:population_size]
+    print("========================================")
+
+Kp, Ki, Kd = best_overall_individual
+rmse, overshoot, rise_time, settling_time = best_overall_metrics
+plt.figure(figsize=(10, 6))
+plt.plot(t, best_overall_y, 'b-', linewidth=2, label='Motor Speed')
+plt.axhline(y=setpoint, color='r', linestyle='--', linewidth=1.5, label=f'Setpoint = {setpoint} RPM')
+plt.axhline(y=setpoint*1.02, color='g', linestyle=':', linewidth=1)
+plt.axhline(y=setpoint*0.98, color='g', linestyle=':', linewidth=1, label='±2% Settling Band')
+plt.ylim(0, setpoint+(0.35*setpoint))
+plt.grid(True)
+plt.title('Best Motor Speed Response - Config 2\n(Fitness: 0.2*RMSE + 0.4*OS + 0.1*RT + 0.3*ST)')
+plt.xlabel('Time (s)')
+plt.ylabel('RPM')
+legend_text = (f"Kp = {Kp:.4f}\nKi = {Ki:.4f}\nKd = {Kd:.4f}\n"
+               f"─────────────\n"
+               f"RMSE        = {rmse:.2f}\n"
+               f"Overshoot   = {overshoot:.2f}%\n"
+               f"Rise Time   = {rise_time:.3f} s\n"
+               f"Settling T  = {settling_time:.3f} s\n"
+               f"Fitness     = {best_overall_fitness:.4f}")
+props = dict(boxstyle='round', facecolor='lightyellow', alpha=0.85)
+plt.text(0.65, 0.35, legend_text, transform=plt.gca().transAxes,
+         fontsize=9, verticalalignment='top', bbox=props, fontfamily='monospace')
+plt.legend(loc='upper left', fontsize=9)
+plt.tight_layout()
+plt.savefig('config2_best_response.png', dpi=150)
+plt.close()
+
+print("\n========================================")
+print("BEST RESULT - CONFIG 2")
+print(f"Kp={Kp:.4f}, Ki={Ki:.4f}, Kd={Kd:.4f}")
+print(f"RMSE={rmse:.4f}, Overshoot={overshoot:.4f}%")
+print(f"Rise Time={rise_time:.4f}s, Settling Time={settling_time:.4f}s")
+print(f"Best Fitness={best_overall_fitness:.4f}")
+print("========================================")
+
+df = pd.DataFrame(records, columns=['Generation', 'Kp', 'Ki', 'Kd', 'filename', 'Fitness', 'RMSE', 'Overshoot', 'RiseTime', 'SettlingTime'])
+df.to_excel('config2_pid_ga_records.xlsx', index=False)
+
+print("\n============================================================")
+print("CONFIG 3 - Rise Time Dominant Fitness")
+print("Pop=20, Gen=80, Mutation=0.15, Crossover=0.85")
+print("Fitness: 0.3*RMSE + 0.1*OS + 0.5*RT + 0.1*ST")
+print("============================================================")
+
+population_size = 20
+num_generations = 80
+mutation_rate = 0.15
+crossover_rate = 0.85
+population = [np.random.rand(3) * [10, 5, 1] for _ in range(population_size)]
+
+records = []
+best_overall_fitness = np.inf
+best_overall_individual = None
+best_overall_y = None
+best_overall_metrics = None
+
+for generation in range(num_generations):
+    print("========================================")
+    print("Gen: ", generation)
+
+    fitnesses = []
+    idx = 0
+    for individual in population:
+        filename, fitness, rmse, overshoot, rise_time, settling_time, y = evaluate(generation, idx, individual, record=True, config_name="config3")
+        fitnesses.append((filename, fitness, rmse, overshoot, rise_time, settling_time, individual))
+        idx=idx+1
+
+        print("---------------------------------------")
+        print("(Kp, Ki, Kd): ", individual)
+        print("fitness: ", fitness)
+        print("rmse: ", rmse)
+        print("overshoot: ", overshoot)
+        print("rise_time: ", rise_time)
+        print("settling_time: ", settling_time)
+
+    gen_best_idx = np.argmin([f[1] for f in fitnesses])
+    if fitnesses[gen_best_idx][1] < best_overall_fitness:
+        best_overall_fitness = fitnesses[gen_best_idx][1]
+        best_overall_individual = fitnesses[gen_best_idx][6].copy()
+        best_overall_metrics = (fitnesses[gen_best_idx][2], fitnesses[gen_best_idx][3],
+                                fitnesses[gen_best_idx][4], fitnesses[gen_best_idx][5])
+        _, _, _, _, _, _, best_overall_y = evaluate(generation, gen_best_idx, best_overall_individual, record=False, config_name="config3")
+
+    for filename, fitness, rmse, overshoot, rise_time, settling_time, individual in fitnesses:
+        records.append([generation] + individual.tolist() + [filename, fitness, rmse, overshoot, rise_time, settling_time])
+
+    new_population = []
+    while len(new_population) < population_size:
+        parent1 = selection(population, fitnesses)
+        new_population.append(parent1)
+        parent2 = selection(population, fitnesses)
+        new_population.append(parent2)
+        child1, child2 = crossover(parent1, parent2)
+        new_population.append(child1)
+        new_population.append(child2)
+        new_population.append(mutate(child1.copy()))
+        new_population.append(mutate(child2.copy()))
+
+    population = new_population[:population_size]
+    print("========================================")
+
+Kp, Ki, Kd = best_overall_individual
+rmse, overshoot, rise_time, settling_time = best_overall_metrics
+plt.figure(figsize=(10, 6))
+plt.plot(t, best_overall_y, 'b-', linewidth=2, label='Motor Speed')
+plt.axhline(y=setpoint, color='r', linestyle='--', linewidth=1.5, label=f'Setpoint = {setpoint} RPM')
+plt.axhline(y=setpoint*1.02, color='g', linestyle=':', linewidth=1)
+plt.axhline(y=setpoint*0.98, color='g', linestyle=':', linewidth=1, label='±2% Settling Band')
+plt.ylim(0, setpoint+(0.35*setpoint))
+plt.grid(True)
+plt.title('Best Motor Speed Response - Config 3\n(Fitness: 0.3*RMSE + 0.1*OS + 0.5*RT + 0.1*ST)')
+plt.xlabel('Time (s)')
+plt.ylabel('RPM')
+legend_text = (f"Kp = {Kp:.4f}\nKi = {Ki:.4f}\nKd = {Kd:.4f}\n"
+               f"─────────────\n"
+               f"RMSE        = {rmse:.2f}\n"
+               f"Overshoot   = {overshoot:.2f}%\n"
+               f"Rise Time   = {rise_time:.3f} s\n"
+               f"Settling T  = {settling_time:.3f} s\n"
+               f"Fitness     = {best_overall_fitness:.4f}")
+props = dict(boxstyle='round', facecolor='lightyellow', alpha=0.85)
+plt.text(0.65, 0.35, legend_text, transform=plt.gca().transAxes,
+         fontsize=9, verticalalignment='top', bbox=props, fontfamily='monospace')
+plt.legend(loc='upper left', fontsize=9)
+plt.tight_layout()
+plt.savefig('config3_best_response.png', dpi=150)
+plt.close()
+
+print("\n========================================")
+print("BEST RESULT - CONFIG 3")
+print(f"Kp={Kp:.4f}, Ki={Ki:.4f}, Kd={Kd:.4f}")
+print(f"RMSE={rmse:.4f}, Overshoot={overshoot:.4f}%")
+print(f"Rise Time={rise_time:.4f}s, Settling Time={settling_time:.4f}s")
+print(f"Best Fitness={best_overall_fitness:.4f}")
+print("========================================")
+
+df = pd.DataFrame(records, columns=['Generation', 'Kp', 'Ki', 'Kd', 'filename', 'Fitness', 'RMSE', 'Overshoot', 'RiseTime', 'SettlingTime'])
+df.to_excel('config3_pid_ga_records.xlsx', index=False)
